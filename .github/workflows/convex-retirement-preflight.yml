@@ -1,0 +1,60 @@
+name: Read Cache Bar Convex deployment identity
+on:
+  push:
+    branches: ['dot/cachebar-convex-verify']
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'dutchiono/cache-bar' && github.actor == 'dutchiono' && github.ref == 'refs/heads/dot/cachebar-convex-verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read deployment identity and usage only
+        env:
+          CONVEX_URL: ${{ secrets.VITE_CONVEX_URL }}
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.parse, urllib.request
+          url=urllib.parse.urlsplit(os.environ.get('CONVEX_URL',''))
+          key=os.environ.get('CONVEX_DEPLOY_KEY','').strip()
+          name=re.fullmatch(r'([a-z0-9][a-z0-9-]{1,62})\.convex\.cloud', url.hostname or '')
+          if not (name and url.scheme=='https' and url.path in ('','/') and not any((url.username,url.password,url.port,url.query,url.fragment))):
+              print('Configured public origin is missing or not an exact Convex Cloud URL.'); sys.exit(1)
+          if not re.fullmatch(r'prod:[a-z0-9-]+\|[^\s]+',key) or not key.startswith('prod:'+name[1]+'|'):
+              print('Existing deploy key is absent or is not bound to this exact production origin.'); sys.exit(1)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          http=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          origin='https://'+url.hostname
+          def read(path):
+              try:
+                  rq=urllib.request.Request(origin+'/api/v1/'+path,headers={'Authorization':'Convex '+key,'Accept':'application/json'},method='GET')
+                  with http.open(rq,timeout=12) as rs:
+                      data=json.loads(rs.read(20000)); print(path+' HTTP '+str(rs.status)); return data
+              except urllib.error.HTTPError as err:
+                  print(path+' HTTP '+str(err.code)); return None
+              except (OSError,ValueError):
+                  print(path+' connection or format check failed'); return None
+          identity=read('deployment_info')
+          if not isinstance(identity,dict): sys.exit(2)
+          fixed={}
+          for k in ('deploymentName','name','projectSlug','deploymentType','deploymentClass','region','state','isPaused','paused'):
+              val=identity.get(k)
+              if type(val) is bool or (isinstance(val,str) and re.fullmatch(r'[A-Za-z0-9 ._-]{1,100}',val)):
+                  fixed[k]=val
+          print('Verified production origin: '+name[1]+'.convex.cloud')
+          print('Deployment identity fields: '+json.dumps(fixed,sort_keys=True))
+          usage=read('get_current_usage')
+          if isinstance(usage,(dict,list)):
+              metrics=set('databaseBandwidth databaseStorage fileStorage fileBandwidth fileStorageBytes databaseStorageBytes dataIngress dataEgress functionCalls functionInvocations functionCallCount actionCompute actionComputeGbSeconds functionExecutionCount scheduledFunctionCount vectorStorage vectorBandwidth scheduledJobs monthly daily total amount value used limit period usage seedStatus metrics deploymentDaily deploymentMonthly functions storage bandwidth compute values currentDay currentMonth dailyUsage monthlyUsage usageMetrics'.split())
+              def keep(v):
+                  if type(v) in (float,int,bool) or v is None: return v
+                  if isinstance(v,str): return v if re.fullmatch(r'(complete|pending|partial|daily|monthly|day|month|[0-9]+(?:\.[0-9]+)?)',v) else None
+                  if isinstance(v,dict): return {k:keep(x) for k,x in v.items() if k in metrics or re.fullmatch(r'[0-9]{4}-[0-9]{2}(?:-[0-9]{2})?',k)}
+                  if isinstance(v,list): return [keep(x) for x in v[:15]]
+                  return None
+              print('Allowlisted usage counters: '+json.dumps(keep(usage),sort_keys=True))
+          PY
